@@ -5,6 +5,7 @@ import importlib
 import importlib.util
 import os
 import shutil
+import sys
 import threading
 import time
 from pathlib import Path
@@ -49,22 +50,48 @@ class BackgroundGamepad:
         self._lock = threading.RLock()
         self._vg: Any = None
         self._pad: Any = None
+        self._last_error: str | None = None
         self._buttons: dict[str, bool] = {name: False for name in _BUTTON_ATTRIBUTES}
         self._triggers: dict[str, float] = {name: 0.0 for name in _TRIGGERS}
         self._sticks = {"left": (0.0, 0.0), "right": (0.0, 0.0)}
 
     def ensure(self) -> None:
-        if self._pad is not None:
-            return
+        with self._lock:
+            if self._pad is not None:
+                return
+            if sys.platform != "win32":
+                self._last_error = "ViGEm/XInput is only supported on Windows"
+                raise BackgroundInputError(self._last_error)
+            try:
+                # vgamepad 0.2 connects to ViGEmBus during import on Windows.
+                vg = importlib.import_module("vgamepad")
+                pad = vg.VX360Gamepad()
+            except ModuleNotFoundError as exc:
+                if exc.name == "vgamepad":
+                    self._last_error = "XInput backend is unavailable; install this project with [xinput]"
+                else:
+                    self._last_error = f"XInput backend could not load vgamepad: {exc}"
+                raise BackgroundInputError(self._last_error) from exc
+            except Exception as exc:
+                self._last_error = f"XInput backend could not connect; verify ViGEmBus: {exc}"
+                raise BackgroundInputError(self._last_error) from exc
+            self._vg, self._pad = vg, pad
+            self._last_error = None
+
+    def _publish_report(self) -> None:
         try:
-            self._vg = importlib.import_module("vgamepad")
-            self._pad = self._vg.VX360Gamepad()
+            self._pad.update()
         except Exception as exc:
-            self._vg = None
-            self._pad = None
-            raise BackgroundInputError(
-                "could not create the ViGEm XInput controller; install this project and verify ViGEmBus"
-            ) from exc
+            # A rejected report must not leave local status showing phantom
+            # inputs, or silently reuse the failing virtual controller.
+            self.close()
+            self._last_error = f"XInput report failed; controller disconnected: {exc}"
+            raise BackgroundInputError(self._last_error) from exc
+
+    def _clear_input_state(self) -> None:
+        self._buttons = {name: False for name in _BUTTON_ATTRIBUTES}
+        self._triggers = {name: 0.0 for name in _TRIGGERS}
+        self._sticks = {"left": (0.0, 0.0), "right": (0.0, 0.0)}
 
     def _set_button(self, name: str, pressed: bool) -> None:
         if name in _TRIGGERS:
@@ -84,6 +111,7 @@ class BackgroundGamepad:
             return {
                 "backend": "ViGEm/XInput",
                 "connected": self._pad is not None,
+                "error": self._last_error,
                 "foreground_activation": False,
                 "buttons": {**self._buttons, **{name: value > 0.0 for name, value in self._triggers.items()}},
                 "sticks": dict(self._sticks),
@@ -97,12 +125,12 @@ class BackgroundGamepad:
             self.ensure()
             previous = self._triggers[name] > 0.0 if name in _TRIGGERS else self._buttons[name]
             self._set_button(name, True)
-            self._pad.update()
+            self._publish_report()
             try:
                 time.sleep(duration_ms / 1000.0)
             finally:
                 self._set_button(name, previous)
-                self._pad.update()
+                self._publish_report()
             return {"button": name, "duration_ms": duration_ms, **self.status()}
 
     def set_buttons(self, buttons: dict[str, bool | None]) -> dict[str, Any]:
@@ -118,7 +146,7 @@ class BackgroundGamepad:
             self.ensure()
             for name, pressed in normalized:
                 self._set_button(name, pressed)
-            self._pad.update()
+            self._publish_report()
             return self.status()
 
     def set_analog(self, x: float, y: float, stick: str = "left") -> dict[str, Any]:
@@ -131,30 +159,28 @@ class BackgroundGamepad:
             self.ensure()
             getattr(self._pad, f"{side}_joystick_float")(x_value_float=x, y_value_float=y)
             self._sticks[side] = (x, y)
-            self._pad.update()
+            self._publish_report()
             return self.status()
 
     def reset(self) -> dict[str, Any]:
         with self._lock:
             self.ensure()
             self._pad.reset()
-            self._pad.update()
-            self._buttons = {name: False for name in _BUTTON_ATTRIBUTES}
-            self._triggers = {name: 0.0 for name in _TRIGGERS}
-            self._sticks = {"left": (0.0, 0.0), "right": (0.0, 0.0)}
+            self._publish_report()
+            self._clear_input_state()
             return self.status()
 
     def close(self) -> None:
         with self._lock:
-            if self._pad is None:
-                return
-            try:
-                self._pad.reset()
-                self._pad.update()
-            except Exception:
-                pass
+            if self._pad is not None:
+                try:
+                    self._pad.reset()
+                    self._pad.update()
+                except Exception:
+                    pass
             self._pad = None
             self._vg = None
+            self._clear_input_state()
 
 
 gamepad = BackgroundGamepad()
@@ -162,7 +188,7 @@ atexit.register(gamepad.close)
 
 
 def xinput_module_available() -> bool:
-    return importlib.util.find_spec("vgamepad") is not None
+    return sys.platform == "win32" and importlib.util.find_spec("vgamepad") is not None
 
 
 def choose_backend(backend: str) -> tuple[str, str | None]:
