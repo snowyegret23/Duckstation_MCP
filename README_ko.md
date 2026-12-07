@@ -81,6 +81,9 @@ python -m pip install -e .
 python -m pip install -e ".[xinput]"
 ```
 
+XInput은 Windows에서만 지원합니다. ViGEmBus 연결이나 입력 전송에 실패하면
+`background_input_status`의 `xinput.error`에서 마지막 오류를 확인할 수 있습니다.
+
 서버를 직접 실행하려면 다음 명령을 사용합니다.
 
 ```powershell
